@@ -1,0 +1,71 @@
+# CDS AI-attribution scan patterns.
+#
+# Loaded at runtime by the sibling `pre-commit` and `commit-msg` hooks.
+# Spec 2623611. Attribution-form scoping repair: W325 (campaign f1d4472094d8aa92).
+#
+# FORMAT
+#   One POSIX extended-regex (ERE) pattern per line.
+#   Blank lines and lines whose first non-space character is `#` are ignored.
+#   Surviving lines are joined with `|` and matched case-insensitively.
+#
+# WHY THIS FILE EXISTS
+#   The rule used to live inside the scanner's own source, so the scanner
+#   matched itself: every commit that touched a hook -- or any file that quoted
+#   the rule -- was blocked forever, with no legitimate way to land a fix.
+#   Moving the rule into data, and excluding exactly this file and the hook
+#   directory from the staged-CONTENT scan, is what makes the rule editable.
+#
+# W325 -- WHY THE ATTRIBUTION FORMS ARE ADJACENCY-ANCHORED
+#   The rule must catch AI-attribution TRAILERS and generated-by lines, and it
+#   must NOT catch governance prose that merely RECORDS who authored something
+#   -- especially when the author named is the human operator. The predecessor
+#   forms `Authored.by.*Claude`, `Written.by.*Claude`, `Made with.*Claude` and
+#   `Generated with|by.*Claude` put an unbounded `.*` between the attribution
+#   phrase and the vendor token. That made the match a bare co-occurrence: a
+#   historical record such as
+#       "Operator roster authored by CJ in his own terminal ...
+#        ~/.claude/state/organism-participants.json"
+#   matched `Authored.by.*Claude` purely because the FILE PATH contains
+#   `.claude`, and W316's first governance-history commit was blocked. See
+#   W325-REPAIR-REPORT.md.
+#
+#   The prose forms below now require the vendor/model token to be the DIRECT
+#   object of the attribution phrase: an attribution verb, whitespace, then the
+#   token, with no intervening sentence. "authored by CJ ... ~/.claude/..." no
+#   longer matches; "Authored by Claude" still does. The `Co-Authored-By:`
+#   trailer forms deliberately KEEP their `.*`, because the trailer prefix is
+#   itself the structural anchor and the identity may sit in the trailing
+#   `<email>` address (e.g. `Co-Authored-By: Name <noreply@anthropic.com>`).
+#
+# WHAT IS *NOT* EXCLUDED
+#   Commit-MESSAGE scanning has no exclusions at all. A commit message carrying
+#   an attribution line is blocked everywhere, always, including from here.
+#   Every staged file outside the hook directory is still scanned.
+#
+# LINE MARKER (staged-CONTENT scan only)
+#   An ADDED line that documents or quotes a pattern below may opt out of the
+#   content scan by carrying the literal token `attribution-pattern-quote-ok`
+#   (legacy alias `ai-attrib-doc`) on that same line. A real attribution line
+#   does not carry the token and is still blocked. The token is NOT honored by
+#   the commit-msg hook: a message that quotes a pattern is still blocked.
+#
+# FAIL-CLOSED
+#   If this file is missing, unreadable, or contains no patterns, both hooks
+#   BLOCK the commit. Deleting the rule does not disable the rule.
+Co-Authored-By:.*Claude
+Co-Authored-By:.*Anthropic
+Co-Authored-By:.*Copilot
+Co-Authored-By:.*GPT
+Co-Authored-By:.*OpenAI
+noreply@anthropic\.com
+Generated[[:space:]]+(with|by)[[:space:]]+\[?(Claude|Anthropic|Copilot|GPT|OpenAI|AI)
+Made[[:space:]]+with[[:space:]]+\[?(Claude|Anthropic|Copilot|GPT|OpenAI)
+(Authored|Written).by[[:space:]:]+\[?(Claude|Anthropic|Copilot|GPT|OpenAI)
+🤖
+# rollout: installed by spec 2623611 on 2026-08-25
+# w325: prose attribution forms adjacency-anchored 2026-09-16 (campaign f1d4472094d8aa92)
+# 2026-10-16 (cds-ai): an optional '[' is allowed before the vendor token, so the
+#   markdown link form of a generated-with footer still matches without its emoji.
+# 2026-10-17 (cds-ai): a colon may separate the authored-by or written-by phrase
+#   from the vendor token (trailer form). The retired pre-commit.d legacy gate
+#   blocked these trailers; this keeps them blocked (spec 2628508).

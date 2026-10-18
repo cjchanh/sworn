@@ -12,15 +12,39 @@
 # commit. So does an unresolvable repository root. Deleting the rule does not
 # disable the rule.
 #
-# SCAN-SKIP IS BOUNDED TO EXACTLY TWO PATHS AND NOTHING ELSE:
+# SCAN-SKIP IS BOUNDED AND EXPLICIT -- THREE THINGS, NOTHING ELSE:
 #   1. this hook's own directory (the repo's .githooks/)
 #   2. the pattern data file
-# Any other staged file carrying an attribution string is still blocked --
-# there is no sentinel, no comment marker, and no per-line opt-out. The
-# companion commit-msg hook applies NO exclusions at all: a commit MESSAGE
-# containing attribution is blocked everywhere, regardless of what is staged.
+#   3. a single ADDED LINE carrying the explicit per-line marker
+#      `attribution-pattern-quote-ok` (legacy alias: `ai-attrib-doc`).
+# Every other staged file carrying an attribution string is still blocked: a
+# real attribution line does not carry the marker, so it stays blocked
+# (fail-closed). The marker test is a substring test: ANY added line that
+# contains the marker anywhere is exempt, the attribution on that line
+# included. It guards against accidents, not against someone who types the
+# marker on purpose (that person can also pass --no-verify). The exemption is
+# CONTENT-ONLY. The companion commit-msg hook applies NO exclusions at all: a
+# commit MESSAGE containing attribution is blocked everywhere, regardless of
+# what is staged.
+#
+# THIS FILE IS ALSO THE CHAIN RUNNER. After the scan and the lint pass it runs
+# every *.sh in the pre-commit.d/ directory beside it (see the end of this
+# file); with no such directory it ends after the lint. Spec 2623715
+# (2026-08-25) rolled an attribution-only hook over repo-specific runners and
+# silently darkened their gates. One byte-identical file now serves cds-ai,
+# ~/.git-template and the fleet, and a repo keeps its own checks as
+# pre-commit.d gates (spec 2628508). In cds-ai a re-roll that drops the chain
+# fails test_pre_commit_chain_integrity.sh.
 
 set -uo pipefail
+
+# Per-line, content-only opt-out for authored documentation that quotes the
+# banned phrases AS THE RULE. A line carrying either token is skipped by THIS
+# hook's content scan only; the commit-msg hook ignores both. The canonical
+# token is `attribution-pattern-quote-ok`; `ai-attrib-doc` is the legacy token
+# already carried by ~10 live docs, kept so no documenting file regresses.
+QUOTE_MARKER="attribution-pattern-quote-ok"
+QUOTE_MARKER_LEGACY="ai-attrib-doc"
 
 # --- resolve the pattern data file relative to THIS hook -------------------
 # Hook-dir-relative resolution is what lets one byte-identical hook work both
@@ -36,12 +60,22 @@ if [ ! -f "$PATTERN_FILE" ] || [ ! -r "$PATTERN_FILE" ]; then
     exit 1
 fi
 
-REGEX="$(awk '
+REGEX="$(LC_ALL=C awk '
     { sub(/\r$/, "") }
     /^[[:space:]]*#/ { next }
     /^[[:space:]]*$/ { next }
     { if (n++) printf "|"; printf "%s", $0 }
 ' "$PATTERN_FILE")"
+REGEX_RC=$?
+
+# A loader that printed part of the rule and then failed must not pass for
+# the rule: the part may be any prefix of it.
+if [ "$REGEX_RC" -ne 0 ]; then
+    echo "BLOCKED: the AI-attribution pattern file could not be read in full (awk=$REGEX_RC):" >&2
+    echo "  $PATTERN_FILE" >&2
+    echo "A partial rule is not the rule (fail-closed)." >&2
+    exit 1
+fi
 
 if [ -z "$REGEX" ]; then
     echo "BLOCKED: AI-attribution pattern file contains no patterns:" >&2
@@ -74,6 +108,36 @@ rel_to_repo() {
 HOOK_DIR_REL="$(rel_to_repo "$HOOK_DIR")"
 PATTERN_REL="$(rel_to_repo "$PATTERN_FILE")"
 
+# A sibling worktree whose core.hooksPath is an ABSOLUTE path into the main
+# checkout runs this hook from outside its own work tree, so the case above
+# yields no exclusion and the worktree's own copy of .githooks/ blocks its
+# commits. When the hook directory sits in a work tree of THIS repository
+# (same common git dir), its repo-relative path names the same two paths
+# here. A foreign hooks directory, or one inside .git/, still adds nothing.
+# The GIT_* variables git exports to hooks would point these queries back at
+# the committing repo, so they are cleared for the hook-side lookup. The
+# committing repo's common dir is found from its own git dir: a GIT_COMMON_DIR
+# in the caller's environment must not be able to claim the same repository.
+if [ -z "$HOOK_DIR_REL" ]; then
+    hook_git() {
+        env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR \
+            -u GIT_PREFIX git -C "$HOOK_DIR" "$@" 2>/dev/null
+    }
+    HOOK_TOP="$(hook_git rev-parse --show-toplevel)"
+    HOOK_COMMON="$(hook_git rev-parse --path-format=absolute --git-common-dir)"
+    HERE_COMMON="$(env -u GIT_COMMON_DIR git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"
+    if [ -n "$HOOK_TOP" ] && [ -n "$HOOK_COMMON" ] && [ -n "$HERE_COMMON" ] \
+        && [ "$(cd -- "$HOOK_COMMON" && pwd -P)" = "$(cd -- "$HERE_COMMON" && pwd -P)" ]; then
+        HOOK_TOP="$(cd -- "$HOOK_TOP" && pwd -P)"
+        case "$HOOK_DIR" in
+            "$HOOK_TOP"/*) HOOK_DIR_REL="${HOOK_DIR#"$HOOK_TOP"/}" ;;
+        esac
+        case "$PATTERN_FILE" in
+            "$HOOK_TOP"/*) PATTERN_REL="${PATTERN_FILE#"$HOOK_TOP"/}" ;;
+        esac
+    fi
+fi
+
 SCAN_PATHSPEC=(".")
 if [ -n "$HOOK_DIR_REL" ]; then
     SCAN_PATHSPEC+=(":(exclude,literal)$HOOK_DIR_REL")
@@ -92,19 +156,83 @@ fi
 # Verified as a live smuggle path before this was replaced. Tracking hunk
 # state instead means the header is excluded because of WHERE it is, and every
 # added line is scanned regardless of what it starts with.
-MATCHES="$(git diff --cached --diff-filter=ACMR -U0 -- "${SCAN_PATHSPEC[@]}" \
-    | awk '
+#
+# Every stage's exit status is checked: a scan that stopped early is not a
+# clean scan. grep exits 1 for "nothing selected" and 2 or more for an error.
+#
+# What git prints is pinned, not inherited. Without these flags, config the
+# committer controls changes the stream this parser reads (all verified fail-
+# opens on 2026-10-17): color.ui/color.diff=always prefixes every line with an
+# escape code; diff.external or a textconv driver replaces the content; and
+# git prints no lines at all for a file it calls binary (a NUL in the first
+# 8000 bytes, or a `-diff` / `binary` attribute: one committed `* -diff` line
+# blinds every later scan). `--diff-filter=d` scans every status except a
+# deletion, which adds no lines; ACMR skipped type changes (a symlink replaced
+# by a regular file).
+#
+# Only the parse runs on BYTES (LC_ALL=C). In a UTF-8 locale BSD awk exits on
+# the first invalid multibyte sequence ("towc: multibyte conversion failure")
+# and every later line went unscanned (verified 2026-10-16). awk also cuts a
+# record at a NUL byte, so NULs are mapped to 0x01 first. The quote marker is
+# ASCII, so the byte-wise index() test is exact.
+SCAN_TMP="$(mktemp "${TMPDIR:-/tmp}/attribution-scan.XXXXXX")" || {
+    echo "BLOCKED: cannot create the scan buffer (fail-closed)." >&2
+    exit 1
+}
+trap 'rm -f -- "$SCAN_TMP"' EXIT
+
+git diff --cached --no-color --no-ext-diff --no-textconv --text \
+        --diff-filter=d -U0 -- "${SCAN_PATHSPEC[@]}" \
+    | LC_ALL=C tr '\000' '\001' \
+    | LC_ALL=C awk -v m1="$QUOTE_MARKER" -v m2="$QUOTE_MARKER_LEGACY" '
         /^diff --git / { inhunk = 0; next }
         /^@@/          { inhunk = 1; next }
-        inhunk && substr($0, 1, 1) == "+" { print substr($0, 2) }
-      ' \
-    | grep -iE "$REGEX")"
+        inhunk && substr($0, 1, 1) == "+" {
+            line = substr($0, 2)
+            if (index(line, m1) || index(line, m2)) next
+            print line
+        }
+      ' > "$SCAN_TMP"
+SCAN_STATUS=("${PIPESTATUS[@]}")
+if [ "${SCAN_STATUS[0]}" -ne 0 ] || [ "${SCAN_STATUS[1]}" -ne 0 ] \
+    || [ "${SCAN_STATUS[2]}" -ne 0 ]; then
+    echo "BLOCKED: the attribution scan did not finish (git diff=${SCAN_STATUS[0]}, tr=${SCAN_STATUS[1]}, awk=${SCAN_STATUS[2]})." >&2
+    echo "An unfinished scan is not a clean scan (fail-closed)." >&2
+    exit 1
+fi
 
-if [ -n "$MATCHES" ]; then
+# Two match passes over the same lines; a hit in either one blocks.
+#   C      byte-exact. macOS grep in a UTF-8 locale does not match an
+#          attribution that follows an invalid UTF-8 byte on the same line,
+#          and still exits 1 (verified 2026-10-17). In C every byte is a
+#          character, so that line still matches.
+#   UTF-8  Unicode spaces (NBSP, U+2003, U+3000) match [[:space:]] and `.`
+#          matches one whole character, as in a UTF-8 shell. The locale is
+#          fixed here, not taken from the caller, so the verdict does not
+#          depend on who commits. Where C.UTF-8 does not exist, grep falls
+#          back to C and this pass repeats the first one.
+MATCHES_C="$(LC_ALL=C grep -a -iE -e "$REGEX" -- "$SCAN_TMP")"
+MATCH_RC_C=$?
+MATCHES_U="$(LC_ALL=C.UTF-8 grep -a -iE -e "$REGEX" -- "$SCAN_TMP")"
+MATCH_RC_U=$?
+# The buffer holds a copy of the staged lines. It must be gone before the lint
+# and the chain run, so a failed removal blocks.
+if ! rm -f -- "$SCAN_TMP"; then
+    echo "BLOCKED: cannot remove the scan buffer, which holds a copy of the staged lines:" >&2
+    echo "  $SCAN_TMP" >&2
+    exit 1
+fi
+if [ "$MATCH_RC_C" -gt 1 ] || [ "$MATCH_RC_U" -gt 1 ]; then
+    echo "BLOCKED: the attribution matcher failed (C pass=$MATCH_RC_C, UTF-8 pass=$MATCH_RC_U; fail-closed)." >&2
+    exit 1
+fi
+
+if [ "$MATCH_RC_C" -eq 0 ] || [ "$MATCH_RC_U" -eq 0 ]; then
     echo "BLOCKED: AI attribution detected in staged content." >&2
     echo "" >&2
     echo "Matched added lines:" >&2
-    echo "$MATCHES" >&2
+    { printf '%s\n' "$MATCHES_C"; printf '%s\n' "$MATCHES_U"; } \
+        | LC_ALL=C awk 'length($0) && !seen[$0]++' >&2
     echo "" >&2
     echo "Remove the attribution before committing." >&2
     echo "Rule source: $PATTERN_FILE" >&2
@@ -132,5 +260,67 @@ if [ -n "$STAGED_HOOKS" ] && [ -f "$LINTER" ]; then
         exit 1
     fi
 fi
+
+# --- pre-commit.d chain ----------------------------------------------------
+# Invokes every executable *.sh in pre-commit.d/ in lex order and aborts on the
+# first non-zero exit. Restored from c4f9f745 after 2d043fbc dropped it.
+#
+# Only an ABSENT directory skips the chain (the bootstrap path, as in
+# c4f9f745). A path that exists but cannot be listed and entered -- a regular
+# file, a dangling symlink, mode 000 or 111 -- made the glob below expand to
+# nothing, so every gate was skipped with no message and no diff (verified
+# 2026-10-17). That is a darkened chain, and it blocks.
+CHAIN_DIR="$HOOK_DIR/pre-commit.d"
+if [ ! -e "$CHAIN_DIR" ] && [ ! -L "$CHAIN_DIR" ]; then
+    exit 0
+fi
+if [ ! -d "$CHAIN_DIR" ] || [ ! -r "$CHAIN_DIR" ] || [ ! -x "$CHAIN_DIR" ]; then
+    echo "BLOCKED:pre-commit:chain_dir_unusable: $CHAIN_DIR" >&2
+    echo "  pre-commit.d exists but is not a readable, searchable directory, so" >&2
+    echo "  no gate in it can run. The commit is not gated." >&2
+    echo "  Repair: restore the directory and its mode (chmod 755), then commit again." >&2
+    exit 1
+fi
+
+shopt -s nullglob
+for hook in "$CHAIN_DIR"/*.sh; do
+  # A darkened gate must never be a silent gate.
+  #
+  # This was `[ -f ] && [ -x ] || continue` until 2026-07-28: a hook that was
+  # present but could not run was SKIPPED with no error, no receipt and a clean
+  # exit, so `chmod -x` on any pre-commit.d gate disabled it invisibly and every
+  # later commit reported success while running one fewer gate than it claimed.
+  # Present-but-unrunnable is a FAILURE, not a skip. Two distinct faults, two
+  # distinct reasons — they are repaired differently.
+  #
+  # Genuine REMOVAL is deliberately not detected here: with nullglob a deleted
+  # hook yields no loop iteration at all, and detecting it would require a
+  # manifest of expected hooks — new unprotected state, a second trust anchor.
+  # It is also unnecessary. Removal is loud: `git rm` of a gate lands a staged
+  # deletion in the very commit being gated, and since a312f81c a .githooks path
+  # cannot land without a spec declaring it. Darkening was the silent path, and
+  # it is the one closed here.
+  if [ ! -f "$hook" ]; then
+    echo "BLOCKED:pre-commit:hook_not_regular_file: $hook" >&2
+    echo "  A pre-commit.d entry matches *.sh but is not a regular file" >&2
+    echo "  (directory, dangling symlink, or device node). The chain cannot" >&2
+    echo "  prove this gate ran, so the commit is not gated." >&2
+    echo "  Repair: remove or replace the entry, then commit again." >&2
+    exit 1
+  fi
+  if [ ! -x "$hook" ]; then
+    echo "BLOCKED:pre-commit:hook_not_executable: $hook" >&2
+    echo "  This gate is present but cannot run, so the commit is NOT gated." >&2
+    echo "  Repair:  chmod +x '$hook'" >&2
+    echo "  Retiring a gate is a deliberate, reviewable act: delete the file" >&2
+    echo "  (git rm) and declare the path in a spec. Never disable a gate by" >&2
+    echo "  clearing its executable bit — that leaves no diff and no receipt." >&2
+    exit 1
+  fi
+  "$hook" "$@"
+  rc=$?
+  [ "$rc" -eq 0 ] || exit "$rc"
+done
+shopt -u nullglob
 
 exit 0

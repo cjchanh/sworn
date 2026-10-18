@@ -27,12 +27,22 @@ if [ ! -f "$PATTERN_FILE" ] || [ ! -r "$PATTERN_FILE" ]; then
     exit 1
 fi
 
-REGEX="$(awk '
+REGEX="$(LC_ALL=C awk '
     { sub(/\r$/, "") }
     /^[[:space:]]*#/ { next }
     /^[[:space:]]*$/ { next }
     { if (n++) printf "|"; printf "%s", $0 }
 ' "$PATTERN_FILE")"
+REGEX_RC=$?
+
+# A loader that printed part of the rule and then failed must not pass for
+# the rule: the part may be any prefix of it.
+if [ "$REGEX_RC" -ne 0 ]; then
+    echo "BLOCKED: the AI-attribution pattern file could not be read in full (awk=$REGEX_RC):" >&2
+    echo "  $PATTERN_FILE" >&2
+    echo "A partial rule is not the rule (fail-closed)." >&2
+    exit 1
+fi
 
 if [ -z "$REGEX" ]; then
     echo "BLOCKED: AI-attribution pattern file contains no patterns:" >&2
@@ -49,13 +59,25 @@ if [ -z "$MSG_FILE" ] || [ ! -r "$MSG_FILE" ]; then
     exit 1
 fi
 
-MATCHES="$(grep -iE "$REGEX" "$MSG_FILE")"
+# Two match passes, as in pre-commit: C is byte-exact (macOS grep in a UTF-8
+# locale skips an attribution that follows an invalid byte on the same line),
+# and a fixed UTF-8 locale matches Unicode spaces. A hit in either blocks; a
+# grep error in either blocks (an invalid rule used to read as "no match").
+MATCHES_C="$(LC_ALL=C grep -a -iE -e "$REGEX" -- "$MSG_FILE")"
+MATCH_RC_C=$?
+MATCHES_U="$(LC_ALL=C.UTF-8 grep -a -iE -e "$REGEX" -- "$MSG_FILE")"
+MATCH_RC_U=$?
+if [ "$MATCH_RC_C" -gt 1 ] || [ "$MATCH_RC_U" -gt 1 ]; then
+    echo "BLOCKED: the attribution matcher failed (C pass=$MATCH_RC_C, UTF-8 pass=$MATCH_RC_U; fail-closed)." >&2
+    exit 1
+fi
 
-if [ -n "$MATCHES" ]; then
+if [ "$MATCH_RC_C" -eq 0 ] || [ "$MATCH_RC_U" -eq 0 ]; then
     echo "BLOCKED: AI attribution detected in the commit message." >&2
     echo "" >&2
     echo "Matched lines:" >&2
-    echo "$MATCHES" >&2
+    { printf '%s\n' "$MATCHES_C"; printf '%s\n' "$MATCHES_U"; } \
+        | LC_ALL=C awk 'length($0) && !seen[$0]++' >&2
     echo "" >&2
     echo "Remove the attribution from the commit message." >&2
     echo "Rule source: $PATTERN_FILE" >&2
@@ -67,8 +89,13 @@ fi
 # commit message; implementing commits that omit the id are invisible to every
 # queue-vs-history tool. No-op unless CDS_ACTIVE_SPEC_ID is set, so manual
 # commits are never burdened. A non-zero exit from the guard is propagated
-# verbatim: a mis-wired guard is loud rather than silently permissive.
-if [ -x "$HOME/.claude/hooks/commit_msg_spec_id_guard.py" ]; then
+# verbatim: a mis-wired guard is loud rather than silently permissive. A set
+# CDS_ACTIVE_SPEC_ID with no HOME cannot locate the guard, so it blocks.
+if [ -n "${CDS_ACTIVE_SPEC_ID:-}" ] && [ -z "${HOME:-}" ]; then
+    echo "BLOCKED: CDS_ACTIVE_SPEC_ID is set but HOME is not, so the spec-id guard cannot be located." >&2
+    exit 1
+fi
+if [ -n "${HOME:-}" ] && [ -x "$HOME/.claude/hooks/commit_msg_spec_id_guard.py" ]; then
     python3 "$HOME/.claude/hooks/commit_msg_spec_id_guard.py" "$1" || exit $?
 fi
 
