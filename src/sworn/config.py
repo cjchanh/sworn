@@ -22,6 +22,9 @@ DEFAULT_SECURITY_PATTERNS: list[str] = [
     r"(^|/)secrets?/",
     r"\.env$",
     r"(^|/)private/",
+    r"(^|/)\.sworn/",
+    r"(^|/)\.githooks/",
+    r"(^|/)\.github/workflows/",
 ]
 
 # Cyrillic/Greek look-alikes -> Latin. Explicit table, no Unicode dependency
@@ -101,6 +104,9 @@ patterns = [
     '(^|/)secrets?/',
     '\\.env$',
     '(^|/)private/',
+    '(^|/)\\.sworn/',
+    '(^|/)\\.githooks/',
+    '(^|/)\\.github/workflows/',
 ]
 
 [allowlist]
@@ -183,6 +189,20 @@ def load_config(repo_root: Path) -> SwornConfig:
         raise ValueError(
             f"Failed to parse {config_path}: {exc}"
         ) from exc
+
+    return _parse(raw)
+
+
+def load_config_bytes(
+    raw_bytes: bytes,
+    source: str = ".sworn/config.toml",
+) -> SwornConfig:
+    """Parse raw TOML bytes into SwornConfig. Fail-closed on invalid UTF-8/TOML."""
+    try:
+        text = raw_bytes.decode("utf-8")
+        raw = tomllib.loads(text)
+    except Exception as exc:
+        raise ValueError(f"Failed to parse {source}: {exc}") from exc
 
     return _parse(raw)
 

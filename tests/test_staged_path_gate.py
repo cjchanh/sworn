@@ -128,29 +128,38 @@ class TestStagedPathGate:
 
     def test_typechange_pr_ci_check_blocks(self, tmp_repo: Path, capsys):
         branch = _git(tmp_repo, "branch", "--show-current").stdout.strip()
+        _enable_protected_pattern(tmp_repo)
+        _git(tmp_repo, "add", "--", ".sworn/config.toml")
         (tmp_repo / "safe-link").write_text("regular")
         _git(tmp_repo, "add", "--", "safe-link")
-        _git(tmp_repo, "commit", "-m", "regular file")
+        _git(tmp_repo, "commit", "--no-verify", "-m", "baseline policy and regular file")
         _git(tmp_repo, "checkout", "-b", "feature")
         (tmp_repo / "safe-link").unlink()
         os.symlink("protected/key.txt", tmp_repo / "safe-link")
         _git(tmp_repo, "add", "--", "safe-link")
         _git(tmp_repo, "commit", "--no-verify", "-m", "typechange to symlink")
-        _enable_protected_pattern(tmp_repo)
         result = cmd_ci_check(tmp_repo, branch)
         output = _captured(capsys)
         assert result == 1
         assert "protected/key.txt" in output
 
-    def test_deletion_of_protected_file_passes(self, tmp_repo: Path):
+    def test_deletion_of_protected_file_blocks(self, tmp_repo: Path, capsys):
         (tmp_repo / "protected").mkdir()
         (tmp_repo / "protected" / "key.txt").write_text("secret")
-        _git(tmp_repo, "add", "--", "protected/key.txt")
-        _git(tmp_repo, "commit", "-m", "add protected")
+        (tmp_repo / "src").mkdir()
+        (tmp_repo / "src" / "ok.py").write_text("print(1)\n")
+        _git(tmp_repo, "add", "--", "protected/key.txt", "src/ok.py")
+        _git(tmp_repo, "commit", "-m", "add protected and ok")
         _enable_protected_pattern(tmp_repo)
         _git(tmp_repo, "rm", "--", "protected/key.txt")
         result = cmd_check(tmp_repo)
-        assert result == 0
+        output = _captured(capsys)
+        assert result == 1
+        assert "protected/key.txt" in output
+        _git(tmp_repo, "reset", "HEAD", "--", "protected/key.txt")
+        _git(tmp_repo, "checkout", "--", "protected/key.txt")
+        _git(tmp_repo, "rm", "--", "src/ok.py")
+        assert cmd_check(tmp_repo) == 0
 
     def test_plain_ok_file_passes(self, tmp_repo: Path):
         _enable_protected_pattern(tmp_repo)

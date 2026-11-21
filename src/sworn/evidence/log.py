@@ -3,12 +3,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from sworn.evidence.signing import compute_key_id
+
+_KEY_ID_RE = re.compile(r"^[0-9a-f]{16}$")
 
 
 class EvidenceLogError(Exception):
@@ -66,6 +69,8 @@ def canonical_json(
 
 def read_last_hash(log_path: Path) -> str:
     """Read the hash of the last entry. Returns 'genesis' if log is empty."""
+    if log_path.is_symlink():
+        raise EvidenceLogError(f"Refusing symlinked evidence log: {log_path}")
     if not log_path.exists():
         return "genesis"
     try:
@@ -129,6 +134,8 @@ def append_entry(
         include_signature_and_key_id=True,
     )
     log_path.parent.mkdir(parents=True, exist_ok=True)
+    if log_path.is_symlink():
+        raise EvidenceLogError(f"Refusing symlinked evidence log: {log_path}")
     with log_path.open("a") as f:
         f.write(entry_json + "\n")
 
@@ -181,6 +188,8 @@ def verify_chain(
     message is prefixed with ``EMPTY`` so callers can distinguish that
     from VALID.
     """
+    if log_path.is_symlink():
+        return False, f"Refusing symlinked evidence log: {log_path}"
     if not log_path.exists():
         return True, "EMPTY: no evidence log found"
 
@@ -223,7 +232,15 @@ def verify_chain(
                     key_id = entry.get("key_id", "")
                     if not key_id:
                         return False, f"Line {line_num}: missing key_id for signed entry"
+                    if not isinstance(key_id, str) or _KEY_ID_RE.fullmatch(key_id) is None:
+                        return False, f"Line {line_num}: invalid key_id format: {key_id!r}"
                     if key_id not in cached_keys:
+                        assert verify_key_dir is not None
+                        if verify_key_dir.is_symlink():
+                            return (
+                                False,
+                                f"Line {line_num}: symlinked verify key directory refused: {verify_key_dir}",
+                            )
                         if not verify_key_dir.exists():
                             return (
                                 False,
@@ -235,16 +252,40 @@ def verify_chain(
                                 f"Line {line_num}: expected key directory, found file: {verify_key_dir}",
                             )
                         pub_path = verify_key_dir / f"{key_id}.pub"
-                        if not pub_path.exists():
+                        if pub_path.is_symlink():
+                            return (
+                                False,
+                                f"Line {line_num}: symlinked signing key refused: {key_id}.pub",
+                            )
+                        if not pub_path.exists() or not pub_path.is_file():
                             return (
                                 False,
                                 f"Line {line_num}: missing signing key {key_id}.pub",
                             )
                         try:
+                            resolved_dir = verify_key_dir.resolve(strict=True)
+                            resolved_pub = pub_path.resolve(strict=True)
+                        except OSError as exc:
+                            return False, f"Line {line_num}: {exc}"
+                        if not resolved_pub.is_relative_to(resolved_dir):
+                            return (
+                                False,
+                                f"Line {line_num}: signing key path escapes verify_key_dir: {key_id}.pub",
+                            )
+                        try:
                             from sworn.evidence.signing import load_verify_key
-                            cached_keys[key_id] = load_verify_key(pub_path)
+
+                            loaded_vk = load_verify_key(resolved_pub)
                         except Exception as exc:
                             return False, f"Line {line_num}: {exc}"
+                        derived_key_id = compute_key_id(loaded_vk)
+                        if derived_key_id != key_id:
+                            return (
+                                False,
+                                f"Line {line_num}: key_id mismatch for {key_id}.pub "
+                                f"(derived {derived_key_id})",
+                            )
+                        cached_keys[key_id] = loaded_vk
                     verify_key_obj = cached_keys[key_id]
 
                 if verify_key_obj is not None:
@@ -255,8 +296,11 @@ def verify_chain(
 
             else:
                 unsigned_count += 1
-                if require_signatures or (
-                    (verify_key is not None or verify_with_key_dir) and signed_count > 0
+                has_unverified_key_id = bool(entry.get("key_id", ""))
+                if (
+                    has_unverified_key_id
+                    or require_signatures
+                    or ((verify_key is not None or verify_with_key_dir) and signed_count > 0)
                 ):
                     return False, f"Line {line_num}: missing signature in signed log"
 

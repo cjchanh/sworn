@@ -11,6 +11,7 @@ from sworn.gates.allowlist import evaluate_allowlist
 from sworn.gates.identity import evaluate_identity
 from sworn.gates.security import evaluate_security
 from sworn.kernels.sdk import (
+    EvaluateFn,
     KernelInput,
     KernelResult,
     load_builtin_kernels,
@@ -38,6 +39,8 @@ def run_pipeline(
     config: SwornConfig,
     *,
     security_reason: str | None = None,
+    custom_kernels: list[tuple[str, EvaluateFn]] | None = None,
+    trusted_ci_mode: bool = False,
 ) -> PipelineResult:
     """Run the full gate pipeline. Deterministic, fail-closed.
 
@@ -109,12 +112,18 @@ def run_pipeline(
             "evidence_log_path": config.evidence_log_path,
             "kernels_enabled": config.kernels_enabled,
             "signing_pub_path": config.signing_pub_path,
+            "signing_key_path": config.signing_key_path,
+            "signing_enabled": config.signing_enabled,
+            "trusted_ci_mode": trusted_ci_mode,
         },
     )
 
     all_kernels = load_builtin_kernels(config.kernels_enabled)
-    custom_dir = repo_root / config.custom_kernel_dir
-    all_kernels.extend(load_custom_kernels(custom_dir))
+    if custom_kernels is not None:
+        all_kernels.extend(custom_kernels)
+    else:
+        custom_dir = repo_root / config.custom_kernel_dir
+        all_kernels.extend(load_custom_kernels(custom_dir))
     all_kernels.sort(key=lambda item: item[0])
 
     dispositions: list[KernelDisposition] = []

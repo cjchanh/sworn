@@ -1,0 +1,3 @@
+workspace = "cds"
+project = "sworn"
+project_strategy = "repo-root"

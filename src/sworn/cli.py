@@ -2,25 +2,42 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import os
 import posixpath
 import re
 import subprocess
 import sys
+import tempfile
 import unicodedata
 from pathlib import Path
 
 from sworn import __version__
-from sworn.config import CONFIG_TEMPLATE, SwornConfig, fold_confusables, load_config
+from sworn.config import (
+    CONFIG_TEMPLATE,
+    SwornConfig,
+    _defaults,
+    fold_confusables,
+    load_config,
+    load_config_bytes,
+)
 from sworn.evidence.log import chain_status, read_entries, verify_chain
 from sworn.evidence.report import generate_report
+from sworn.kernels.sdk import (
+    EvaluateFn,
+    load_custom_kernels_from_sources,
+    make_blocked_kernel,
+)
 from sworn.pipeline import run_pipeline
 
 _SYMLINK_MODE = "120000"
-_DIFF_FILTER = "ACMRTUXB"
+_DIFF_FILTER = "ACMRDTUXB"
 _LS_FILES_RECORD = re.compile(
     r"^([0-7]{6}) ([0-9a-f]{40}|[0-9a-f]{64}) ([0-3])\t(.*)$"
+)
+_LS_TREE_RECORD = re.compile(
+    r"^([0-7]{6}) (blob|tree|commit) ([0-9a-f]{40}|[0-9a-f]{64})\t(.*)$"
 )
 
 
@@ -426,12 +443,12 @@ def _git_z(
 def _get_staged_files(repo_root: Path) -> list[str]:
     """Get list of staged files via git.
 
-    Candidate set is ``git diff --cached --name-only -z --diff-filter=ACMRTUXB``
+    Candidate set is ``git diff --cached --name-only -z --diff-filter=ACMRDTUXB``
     plus intent-to-add entries from ``git status --porcelain=v2 -z`` rows
     whose index status contains ``A`` and whose index blob is an all-zero
     OID (40 hex on SHA-1 repos, 64 hex on SHA-256 repos).
     ``git diff --cached --diff-filter=A`` misses those. Deletions (D)
-    stay excluded.
+    are included so removing protected files is gated.
 
     A failed probe is never an empty staging area: callers must not be able to
     confuse "git could not answer" with "nothing is staged".
@@ -507,13 +524,27 @@ def _parse_ls_files_record(record: str) -> tuple[str, str, str, str] | None:
     return match.group(1), match.group(2), match.group(3), match.group(4)
 
 
+def _parse_ls_tree_record(record: str) -> tuple[str, str, str, str] | None:
+    match = _LS_TREE_RECORD.match(record)
+    if match is None:
+        return None
+    return match.group(1), match.group(2), match.group(3), match.group(4)
+
+
 def _lexical_escapes(path: str) -> bool:
     normalised = posixpath.normpath(path)
     return posixpath.isabs(normalised) or normalised == ".." or normalised.startswith("../")
 
 
-def _index_record(repo_root: Path, path: str) -> tuple[str, str]:
-    """Return (mode, sha) from the index. Pathspec is literal; worktree is ignored."""
+def _index_record(
+    repo_root: Path,
+    path: str,
+    fallback_trees: tuple[str, ...] = ("HEAD",),
+) -> tuple[str, str]:
+    """Return (mode, sha) from the index (or fallback commit trees for deletions).
+
+    Pathspec is literal; worktree is ignored.
+    """
     out = _git_z(
         repo_root,
         ["ls-files", "-s", "-z", "--", f":(literal){path}"],
@@ -524,12 +555,34 @@ def _index_record(repo_root: Path, path: str) -> tuple[str, str]:
         parsed = _parse_ls_files_record(record)
         if parsed is not None and parsed[3] == path:
             matches.append(parsed)
-    if not matches:
-        raise PathGateBlocked(f"index-unreadable: {path}")
-    for mode, sha, stage, _name in matches:
-        if stage == "0":
-            return mode, sha
-    return matches[0][0], matches[0][1]
+    if matches:
+        for mode, sha, stage, _name in matches:
+            if stage == "0":
+                return mode, sha
+        return matches[0][0], matches[0][1]
+
+    for tree_ref in fallback_trees:
+        if not tree_ref:
+            continue
+        try:
+            tree_out = _git_z(
+                repo_root,
+                ["ls-tree", "-z", tree_ref, "--", f":(literal){path}"],
+                probe="git tree probe",
+            )
+        except RuntimeError as exc:
+            if isinstance(
+                exc.__cause__,
+                (subprocess.TimeoutExpired, OSError, UnicodeDecodeError),
+            ):
+                raise
+            continue
+        for record in _nul_split(tree_out):
+            parsed_tree = _parse_ls_tree_record(record)
+            if parsed_tree is not None and parsed_tree[3] == path:
+                return parsed_tree[0], parsed_tree[2]
+
+    raise PathGateBlocked(f"index-unreadable: {path}")
 
 
 def _symlink_blob_target(repo_root: Path, sha: str, raw_path: str) -> str:
@@ -550,6 +603,8 @@ def evaluate_path_gate_candidates(
     repo_root: Path,
     paths: list[str],
     patterns: list[re.Pattern[str]] | None = None,
+    *,
+    fallback_trees: tuple[str, ...] = ("HEAD",),
 ) -> tuple[list[str], str | None]:
     """Return evaluated candidates for both ``check`` and ``ci-check``.
 
@@ -609,7 +664,9 @@ def evaluate_path_gate_candidates(
             hard_block = PathGateBlocked(f"symlink-escapes-repo: {path}")
             continue
         try:
-            mode, sha = _index_record(repo_root, path)
+            mode, sha = _index_record(
+                repo_root, path, fallback_trees=fallback_trees
+            )
             if mode != _SYMLINK_MODE:
                 continue
             if _is_zero_oid(sha):
@@ -669,28 +726,11 @@ def _is_full_sha(ref: str) -> bool:
     return len(ref) == 40 and all(c in "0123456789abcdefABCDEF" for c in ref)
 
 
-def _get_pr_diff_files(repo_root: Path, base_ref: str | None = None) -> list[str]:
-    """Get list of files changed in PR diff.
-
-    A failed probe is never an empty diff. If no candidate ref yields a
-    computable diff, this raises ``DiffBaseUnresolved`` rather than returning
-    ``[]`` — unconditionally, whether or not ``SWORN_CI`` is set. Returning an
-    empty list here would make an unresolvable base indistinguishable from a
-    clean diff, which is the fail-open path this function must not have.
-
-    ``SWORN_CI=1`` continues to govern exactly one thing: the stricter *base-ref
-    format* policy that requires a full 40-hex SHA. That is a CI-specific
-    requirement (the base SHA comes from ``github.event.pull_request.base.sha``)
-    and is deliberately not the local default, so a developer can still run
-    ``ci-check --base my-branch``. Pipelines already setting ``SWORN_CI=1``
-    therefore see no behavior change.
-
-    Raises:
-        DiffBaseUnresolved: no candidate ref produced a computable diff, or the
-            resolved base ref was empty.
-        RuntimeError: CI mode was declared and the base ref is missing or is not
-            a full 40-hex SHA.
-    """
+def _resolve_pr_diff(
+    repo_root: Path,
+    base_ref: str | None = None,
+) -> tuple[str, list[str]]:
+    """Resolve the PR diff base ref and return ``(resolved_ref, files)``."""
     ci_mode = os.environ.get("SWORN_CI") == "1"
     if base_ref is None:
         base_ref = os.environ.get("SWORN_BASE_SHA")
@@ -743,13 +783,285 @@ def _get_pr_diff_files(repo_root: Path, base_ref: str | None = None) -> list[str
             ):
                 raise
             continue
-        return _nul_split(out)
+        return ref, _nul_split(out)
 
     raise DiffBaseUnresolved(
         f"Failed to compute diff against base {base_ref!r} "
         f"(tried: {', '.join(refs)}). Ensure the base ref is fetched — in CI, "
         "actions/checkout needs fetch-depth: 0 and the base SHA available."
     )
+
+
+def _get_pr_diff_files(repo_root: Path, base_ref: str | None = None) -> list[str]:
+    """Get list of files changed in PR diff.
+
+    A failed probe is never an empty diff. If no candidate ref yields a
+    computable diff, this raises ``DiffBaseUnresolved`` rather than returning
+    ``[]`` — unconditionally, whether or not ``SWORN_CI`` is set. Returning an
+    empty list here would make an unresolvable base indistinguishable from a
+    clean diff, which is the fail-open path this function must not have.
+
+    ``SWORN_CI=1`` continues to govern exactly one thing: the stricter *base-ref
+    format* policy that requires a full 40-hex SHA. That is a CI-specific
+    requirement (the base SHA comes from ``github.event.pull_request.base.sha``)
+    and is deliberately not the local default, so a developer can still run
+    ``ci-check --base my-branch``. Pipelines already setting ``SWORN_CI=1``
+    therefore see no behavior change.
+
+    Raises:
+        DiffBaseUnresolved: no candidate ref produced a computable diff, or the
+            resolved base ref was empty.
+        RuntimeError: CI mode was declared and the base ref is missing or is not
+            a full 40-hex SHA.
+    """
+    _resolved_ref, files = _resolve_pr_diff(repo_root, base_ref)
+    return files
+
+
+def _git_blob_bytes(
+    repo_root: Path,
+    sha: str,
+    *,
+    probe: str = "git blob probe",
+) -> bytes:
+    """Read raw blob bytes from Git object storage without consulting worktree."""
+    try:
+        result = subprocess.run(
+            ["git", "cat-file", "blob", sha],
+            capture_output=True,
+            cwd=repo_root,
+            timeout=10,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"{probe} timed out after {exc.timeout}s") from exc
+    except OSError as exc:
+        raise RuntimeError(f"{probe} failed: {exc}") from exc
+    if result.returncode != 0:
+        stderr_raw = result.stderr
+        if isinstance(stderr_raw, bytes):
+            detail = stderr_raw.decode("utf-8", errors="replace").strip()
+        else:
+            detail = (stderr_raw or "").strip()
+        raise RuntimeError(detail or f"{probe} exited {result.returncode}")
+    raw = result.stdout
+    if isinstance(raw, str):
+        return raw.encode("utf-8")
+    return raw
+
+
+def _load_config_from_ref(repo_root: Path, ref: str) -> SwornConfig:
+    """Load ``.sworn/config.toml`` strictly from ``ref`` (never worktree)."""
+    out = _git_z(
+        repo_root,
+        ["ls-tree", "-z", ref, "--", ":(literal).sworn/config.toml"],
+        probe="git base-config probe",
+    )
+    for record in _nul_split(out):
+        parsed = _parse_ls_tree_record(record)
+        if parsed is not None and parsed[3] == ".sworn/config.toml":
+            mode, obj_type, sha, _path = parsed
+            if mode == _SYMLINK_MODE or obj_type != "blob":
+                raise ValueError(
+                    f"Refusing non-blob .sworn/config.toml in {ref} (mode {mode})"
+                )
+            raw_bytes = _git_blob_bytes(
+                repo_root, sha, probe="git base-config blob probe"
+            )
+            return load_config_bytes(raw_bytes, source=f"{ref}:.sworn/config.toml")
+    return _defaults()
+
+
+def _load_custom_kernels_from_ref(
+    repo_root: Path,
+    ref: str,
+    custom_kernel_dir: str,
+) -> list[tuple[str, EvaluateFn]]:
+    """Load ``*.py`` custom kernels strictly from ``ref`` (never worktree)."""
+    norm_dir = posixpath.normpath(custom_kernel_dir.strip()).strip("/")
+    if not norm_dir or norm_dir == "." or _lexical_escapes(norm_dir):
+        return [
+            (
+                "custom_dir",
+                make_blocked_kernel(
+                    "custom_dir",
+                    f"Invalid custom_dir in {ref}: {custom_kernel_dir!r}",
+                ),
+            )
+        ]
+
+    dir_entry = _git_z(
+        repo_root,
+        ["ls-tree", "-z", ref, "--", f":(literal){norm_dir}"],
+        probe="git base-kernels dir probe",
+    )
+    for record in _nul_split(dir_entry):
+        parsed = _parse_ls_tree_record(record)
+        if parsed is not None and parsed[3] == norm_dir:
+            if parsed[0] == _SYMLINK_MODE or parsed[1] != "tree":
+                return [
+                    (
+                        "custom_dir",
+                        make_blocked_kernel(
+                            "custom_dir",
+                            f"Refusing non-directory custom_dir in {ref}: {norm_dir}",
+                        ),
+                    )
+                ]
+
+    out = _git_z(
+        repo_root,
+        ["ls-tree", "-z", ref, "--", f"{norm_dir}/"],
+        probe="git base-kernels probe",
+    )
+    sources: list[tuple[str, str, str]] = []
+    blocked: list[tuple[str, EvaluateFn]] = []
+    tree_entries: list[tuple[str, str, str, str]] = []
+    for record in _nul_split(out):
+        parsed = _parse_ls_tree_record(record)
+        if parsed is not None:
+            tree_entries.append(parsed)
+
+    tree_entries.sort(key=lambda item: item[3])
+    for mode, obj_type, sha, entry_path in tree_entries:
+        if posixpath.dirname(entry_path) != norm_dir:
+            continue
+        base_name = posixpath.basename(entry_path)
+        if not base_name.endswith(".py") or base_name.startswith("_"):
+            continue
+        stem = Path(base_name).stem
+        label = f"{ref}:{entry_path}"
+        if mode == _SYMLINK_MODE or obj_type != "blob":
+            blocked.append(
+                (
+                    stem,
+                    make_blocked_kernel(
+                        stem,
+                        f"Refusing non-blob kernel: {label}",
+                        f"Fix kernel {stem} at {label}",
+                    ),
+                )
+            )
+            continue
+        try:
+            raw_bytes = _git_blob_bytes(
+                repo_root, sha, probe="git base-kernel blob probe"
+            )
+            code = raw_bytes.decode("utf-8")
+        except Exception:
+            blocked.append(
+                (
+                    stem,
+                    make_blocked_kernel(
+                        stem,
+                        f"Failed to read kernel: {label}",
+                        f"Fix kernel {stem} at {label}",
+                    ),
+                )
+            )
+            continue
+        sources.append((stem, label, code))
+
+    loaded = load_custom_kernels_from_sources(sources)
+    loaded.extend(blocked)
+    return loaded
+
+
+def _materialize_pub_keys_from_ref(
+    repo_root: Path,
+    ref: str,
+    signing_pub_path: str,
+    dest_dir: Path,
+) -> Path:
+    """Materialize trusted ``.pub`` keys strictly from ``ref`` into ``dest_dir``."""
+    raw = signing_pub_path.strip()
+    norm_rel = posixpath.normpath(raw).lstrip("/")
+    if not norm_rel or norm_rel == "." or _lexical_escapes(norm_rel):
+        raise ValueError(
+            f"Invalid signing.pub_path in {ref}: {signing_pub_path!r}"
+        )
+
+    exact_out = _git_z(
+        repo_root,
+        ["ls-tree", "-z", ref, "--", f":(literal){norm_rel}"],
+        probe="git base-keys probe",
+    )
+    dir_exists = False
+    for record in _nul_split(exact_out):
+        parsed = _parse_ls_tree_record(record)
+        if parsed is not None and parsed[3] == norm_rel:
+            mode, obj_type, sha, _path = parsed
+            if mode == _SYMLINK_MODE:
+                raise ValueError(
+                    f"Refusing symlinked signing.pub_path in {ref}: {norm_rel}"
+                )
+            if obj_type == "blob":
+                raw_bytes = _git_blob_bytes(
+                    repo_root, sha, probe="git base-key blob probe"
+                )
+                target_file = dest_dir / posixpath.basename(norm_rel)
+                fd = os.open(
+                    target_file,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                    0o600,
+                )
+                try:
+                    os.write(fd, raw_bytes)
+                finally:
+                    os.close(fd)
+                return target_file
+            if obj_type == "tree":
+                dir_exists = True
+
+    sub_out = _git_z(
+        repo_root,
+        ["ls-tree", "-z", ref, "--", f"{norm_rel}/"],
+        probe="git base-keys dir probe",
+    )
+    keys_sub = dest_dir / "keys"
+    keys_sub.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(keys_sub, 0o700)
+    wrote_any = False
+    for record in _nul_split(sub_out):
+        parsed = _parse_ls_tree_record(record)
+        if parsed is None:
+            continue
+        mode, obj_type, sha, entry_path = parsed
+        if posixpath.dirname(entry_path) != norm_rel:
+            continue
+        base_name = posixpath.basename(entry_path)
+        if not base_name.endswith(".pub"):
+            continue
+        if mode == _SYMLINK_MODE or obj_type != "blob":
+            raise ValueError(
+                f"Refusing non-blob public key in {ref}: {entry_path}"
+            )
+        raw_bytes = _git_blob_bytes(
+            repo_root, sha, probe="git base-key blob probe"
+        )
+        out_file = keys_sub / base_name
+        fd = os.open(
+            out_file,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        try:
+            os.write(fd, raw_bytes)
+        finally:
+            os.close(fd)
+        wrote_any = True
+
+    if wrote_any or dir_exists:
+        return keys_sub
+    return dest_dir / "missing-keys"
+
+
+def _try_merge_base(repo_root: Path, ref: str) -> str:
+    """Best-effort merge-base SHA for fallback tree lookups on deleted files."""
+    try:
+        res = _run_git(repo_root, ["merge-base", ref, "HEAD"])
+    except Exception:
+        return ""
+    return res.stdout.strip() if res.returncode == 0 else ""
 
 
 ADVISORY_BANNER = """\
@@ -781,25 +1093,32 @@ def cmd_ci_check(
         )
         return 1
 
-    try:
-        config = load_config(repo_root)
-    except ValueError as exc:
-        print(f"Config error: {exc}", file=sys.stderr)
-        return 1
-
     pattern_reason = None
     files: list[str] = []
     try:
-        files = _get_pr_diff_files(repo_root, base_ref)
+        resolved_ref, files = _resolve_pr_diff(repo_root, base_ref)
+        config = _load_config_from_ref(repo_root, resolved_ref)
         if files:
+            merge_base = _try_merge_base(repo_root, resolved_ref)
+            fallback_trees = tuple(
+                dict.fromkeys(
+                    t for t in ("HEAD", merge_base, resolved_ref) if t
+                )
+            )
             files, pattern_reason = evaluate_path_gate_candidates(
-                repo_root, files, config.security_patterns
+                repo_root,
+                files,
+                config.security_patterns,
+                fallback_trees=fallback_trees,
             )
     except DiffBaseUnresolved as exc:
         if advisory:
             print(ADVISORY_BANNER.format(reason=exc), file=sys.stderr)
             return 0
         print(f"SWORN BLOCKED — {exc}", file=sys.stderr)
+        return 1
+    except ValueError as exc:
+        print(f"Config error: {exc}", file=sys.stderr)
         return 1
     except RuntimeError as exc:
         print(f"SWORN BLOCKED — {exc}", file=sys.stderr)
@@ -811,11 +1130,38 @@ def cmd_ci_check(
         print("SWORN PASS — no files in diff")
         return 0
 
-    # A path-gate hit (pattern, symlink target, confusable name, intent-to-add,
-    # unreadable index) is handed to the pipeline as the security verdict, so the
-    # pipeline blocks, runs the remaining structural gates, and writes the one
-    # evidence entry itself. Nothing is written or rewritten outside the pipeline.
-    result = run_pipeline(repo_root, files, config, security_reason=pattern_reason)
+    try:
+        trusted_kernels = _load_custom_kernels_from_ref(
+            repo_root, resolved_ref, config.custom_kernel_dir
+        )
+        with tempfile.TemporaryDirectory(prefix="sworn-ci-keys-") as tmp_keys:
+            tmp_keys_path = Path(tmp_keys)
+            os.chmod(tmp_keys_path, 0o700)
+            trusted_pub_path = _materialize_pub_keys_from_ref(
+                repo_root,
+                resolved_ref,
+                config.signing_pub_path,
+                tmp_keys_path,
+            )
+            ci_config = dataclasses.replace(
+                config, signing_pub_path=str(trusted_pub_path)
+            )
+            # A path-gate hit (pattern, symlink target, confusable name,
+            # intent-to-add, unreadable index) is handed to the pipeline as the
+            # security verdict, so the pipeline blocks, runs the remaining
+            # structural gates, and writes the one evidence entry itself.
+            # Nothing is written or rewritten outside the pipeline.
+            result = run_pipeline(
+                repo_root,
+                files,
+                ci_config,
+                security_reason=pattern_reason,
+                custom_kernels=trusted_kernels,
+                trusted_ci_mode=True,
+            )
+    except (ValueError, RuntimeError) as exc:
+        print(f"SWORN BLOCKED — {exc}", file=sys.stderr)
+        return 1
 
     if result.decision == "PASS":
         print(f"SWORN PASS — {len(files)} file(s) gated (CI)")
